@@ -347,6 +347,18 @@ Run the tests with `python3 -m unittest discover -s tests` from the project fold
   the request, up to the 10 second timeout, so the page knows the
   outcome before it renders
 
+**v0.5c — the cap line tells the truth (wording only)**
+- When five codes have gone out in an hour and she taps again, the
+  page used to say "Check the number above", which blamed her number
+  and told her to tap again even though the tap sends nothing until
+  the hour rolls. It now says plainly that no new code can go out
+  right now, five codes already went to the number in the last hour,
+  and her file is still here with Aditya messaging her to check it.
+  One line, true whether a live code is still waiting to be typed or
+  has run out, and the entry box stays when one is live. Nothing else
+  changes: same five per hour cap, same minute cooldown, same
+  download, same no lockout ever
+
 **v0.3 — human handoff (the promise kept)**
 - A customer asking for a person ("talk to someone", "manager se baat karni
   hai", "call me") — or the bot failing them twice in a row — opens a
@@ -493,8 +505,12 @@ each is on at startup. `GET /webhook` (Meta's verification) and
 `/health` always stay open.
 
 **Roadmap**
-- v0.4b: owner ping on WhatsApp when a handoff opens (needs a template
-  message + Meta approval)
+- v0.5, v0.5a, v0.5b, v0.5c are done: the quiet-hours queue, the
+  number check-back, the gated code challenge, and the truthful cap
+  line. What is left is not code: the code template filed alongside
+  the owner ping template (UTILITY, two body parameters: the code,
+  then the shop name), Meta approval for both templates, and the
+  first pilot config once Snips confirms prices and durations
 - Many shops on one install: webhook routing is done, each WhatsApp
   number id maps to its shop in profiles/registry.json and each shop
   keeps its own stores under data/shops/<shop id>/; per shop dashboard
