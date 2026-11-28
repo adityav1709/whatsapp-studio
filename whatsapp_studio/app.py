@@ -4057,11 +4057,18 @@ def make_handler(studio, router=None, dashboard_passwords=None, now=None):
                                 "No code yet? Wait a minute, then tap "
                                 "Send the code again."
                             )
+                        elif why == "cap":
+                            error = (
+                                "No new code can go out right now. Five codes "
+                                "already went to this number in the last hour. "
+                                "Your file is still here, and Aditya will message "
+                                "you on WhatsApp and check it with you."
+                            )
                         else:
                             error = (
-                                "No code yet? Check the number above. If it is "
-                                "right, tap Send the code again. If it is wrong, "
-                                "tap Change it and fix it."
+                                "No code yet? That happens sometimes. Your file is "
+                                "still here, and Aditya will message you on WhatsApp "
+                                "and check it with you."
                             )
                         code_state = {
                             "kind": studio.onboard_code_state(profile["phone"], now),
