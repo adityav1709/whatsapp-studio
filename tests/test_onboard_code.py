@@ -95,6 +95,20 @@ def _code_block(body):
     return re.sub(r"<[^>]+>", "", body[start:end])
 
 
+CAP_LINE = (
+    "No new code can go out right now. Five codes already went to this "
+    "number in the last hour. Your file is still here, and Aditya will "
+    "message you on WhatsApp and check it with you."
+)
+
+OLD_CAP_LINE = (
+    "No code yet? Check the number above. If it is right, tap "
+    "Send the code again. If it is wrong, tap Change it and fix it."
+)
+
+DASHES = ("-", "\u2010", "\u2011", "\u2012", "\u2013", "\u2014")
+
+
 class TestOnboardCodeHttp(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -283,6 +297,22 @@ class TestOnboardCodeHttp(unittest.TestCase):
         _, body, _ = self._verify_code(self._live_code())
         self.assertIn("Your number is checked", body)
 
+    def _send_five_codes(self):
+        """Drive five sends, stepping the last send back past the
+        minute cooldown before each one, so the sixth tap hits the
+        five per hour cap."""
+        self._send_code()
+        for _ in range(4):
+            record = self.studio._onboard_codes["9899912779"]
+            record["sent_at"] -= timedelta(seconds=61)
+            self._send_code()
+        self.assertEqual(len(self.sender.template_calls), 5)
+
+    def _cap_tap(self):
+        record = self.studio._onboard_codes["9899912779"]
+        record["sent_at"] -= timedelta(seconds=61)
+        return self._send_code()
+
     def test_resend_inside_the_minute_sends_nothing(self):
         self._send_code()
         _, body, _ = self._send_code()
@@ -290,24 +320,95 @@ class TestOnboardCodeHttp(unittest.TestCase):
         self.assertIn(
             "No code yet? Wait a minute, then tap Send the code again.", body
         )
+        self.assertNotIn(CAP_LINE, body)
+        self.assertNotIn(OLD_CAP_LINE, body)
         self.assertIn("Your code", body)
 
     def test_send_cap_five_per_hour(self):
-        self._send_code()
-        for _ in range(4):
-            record = self.studio._onboard_codes["9899912779"]
-            record["sent_at"] -= timedelta(seconds=61)
-            self._send_code()
+        self._send_five_codes()
+        _, body, _ = self._cap_tap()
         self.assertEqual(len(self.sender.template_calls), 5)
+        self.assertIn(CAP_LINE, body)
+        self.assertNotIn(OLD_CAP_LINE, body)
+        # The fifth code is still live, so the entry box stays and
+        # the code still verifies: the cap tap voids nothing.
+        self.assertIn("Your code", body)
+        self.assertIn("Confirm my number", body)
+        _, body, _ = self._verify_code(self._live_code())
+        self.assertIn("Your number is checked", body)
+
+    def test_cap_hit_with_expired_code_shows_no_entry_box(self):
+        self._send_five_codes()
         record = self.studio._onboard_codes["9899912779"]
-        record["sent_at"] -= timedelta(seconds=61)
-        _, body, _ = self._send_code()
+        record["expires_at"] = record["sent_at"] - timedelta(seconds=1)
+        _, body, _ = self._cap_tap()
         self.assertEqual(len(self.sender.template_calls), 5)
-        self.assertIn(
-            "No code yet? Check the number above. If it is right, tap "
-            "Send the code again. If it is wrong, tap Change it and fix it.",
-            body,
-        )
+        self.assertIn(CAP_LINE, body)
+        self.assertNotIn(OLD_CAP_LINE, body)
+        self.assertNotIn("Your code", body)
+        self.assertIn("Send me a code", body)
+
+    def test_cap_hit_after_voided_code_shows_no_entry_box(self):
+        self._send_five_codes()
+        for _ in range(3):
+            self._verify_code("000000")
+        _, body, _ = self._cap_tap()
+        self.assertEqual(len(self.sender.template_calls), 5)
+        self.assertIn(CAP_LINE, body)
+        self.assertNotIn(OLD_CAP_LINE, body)
+        self.assertNotIn("Your code", body)
+        self.assertIn("Send me a code", body)
+
+    def test_cap_lifts_after_the_hour(self):
+        self._send_five_codes()
+        record = self.studio._onboard_codes["9899912779"]
+        record["sends"] = [
+            sent - timedelta(minutes=61) for sent in record["sends"]
+        ]
+        record["sent_at"] -= timedelta(minutes=61)
+        _, body, _ = self._send_code()
+        self.assertEqual(len(self.sender.template_calls), 6)
+        self.assertNotIn(CAP_LINE, body)
+        self.assertIn("Your code", body)
+
+    def test_cap_line_has_no_dash(self):
+        self._send_five_codes()
+        _, body, _ = self._cap_tap()
+        self.assertIn(CAP_LINE, body)
+        for dash in DASHES:
+            self.assertNotIn(dash, CAP_LINE)
+            self.assertNotIn(dash, _code_block(body))
+
+    def test_download_still_offered_at_the_cap(self):
+        def _download():
+            status, body, headers = self._post_form(
+                "/onboard/download", _fields()
+            )
+            self.assertEqual(status, 200)
+            self.assertIn("attachment", headers.get("Content-Disposition", ""))
+            self.assertIn("Snips Salon", body)
+
+        self._send_five_codes()
+        _, body, _ = self._cap_tap()
+        self.assertIn(CAP_LINE, body)
+        _download()
+        record = self.studio._onboard_codes["9899912779"]
+        record["expires_at"] = record["sent_at"] - timedelta(seconds=1)
+        _, body, _ = self._cap_tap()
+        self.assertIn(CAP_LINE, body)
+        self.assertNotIn("Your code", body)
+        _download()
+
+    def test_no_phone_number_and_no_code_in_cap_log_lines(self):
+        self._send_five_codes()
+        code = self._live_code()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            _, body, _ = self._cap_tap()
+        self.assertIn(CAP_LINE, body)
+        self.assertEqual(len(self.sender.template_calls), 5)
+        self.assertNotIn("9899912779", buf.getvalue())
+        self.assertNotIn(code, buf.getvalue())
 
     def test_download_never_blocked(self):
         # No code, code sent, code expired, code voided, cap hit,
@@ -395,6 +496,7 @@ class TestOnboardCodeHttp(unittest.TestCase):
                 "customers message, or set up WhatsApp on it first.",
                 body,
             )
+            self.assertNotIn(CAP_LINE, body)
             self.assertIn(
                 "Stuck? Aditya will message you on WhatsApp and check it "
                 "with you. Nothing goes live until you say so.",
@@ -411,6 +513,7 @@ class TestOnboardCodeHttp(unittest.TestCase):
             "and Aditya will message you on WhatsApp and check it with you.",
             body,
         )
+        self.assertNotIn(CAP_LINE, body)
         self.assertIn("Send me a code", body)
         self.sender.fail_with = RuntimeError("network down")
         _, body, _ = self._send_code()
