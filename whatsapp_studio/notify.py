@@ -437,8 +437,10 @@ class WhatsAppNotifier:
             "{} ({})".format(
                 _short(handoff.get("name") or "Customer", 60), handoff["phone"]
             ),
-            _short(handoff.get("reason") or "", 120),
-            _short(handoff.get("trigger") or "", 200),
+            _short(
+                (handoff.get("reason") or "").strip() or "asked for a person", 120
+            ),
+            _short((handoff.get("trigger") or "").strip() or "no message left", 200),
         ]
         try:
             self.sender.send_template(
