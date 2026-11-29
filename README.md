@@ -505,14 +505,17 @@ each is on at startup. `GET /webhook` (Meta's verification) and
 `/health` always stay open.
 
 **Roadmap**
-- v0.5, v0.5a, v0.5b, v0.5c are done: the quiet-hours queue, the
-  number check-back, the gated code challenge, and the truthful cap
-  line. The filing pack is written (`templates.md`): exact body
-  copy for both templates, `owner_handoff_ping` and
-  `onboard_setup_code`, ready to paste into WhatsApp Manager. What
-  is left is not code: filing both templates, Meta approval for
-  both, then the Render env vars in `templates.md`, and the first
-  pilot config once Snips confirms prices and durations
+- v0.5, v0.5a, v0.5b, v0.5c, v0.5d are done: the quiet-hours queue,
+  the number check-back, the gated code challenge, the truthful cap
+  line, and the owner ping surviving a transient Meta failure: one
+  quick retry in the call, then the queue retries at 5, 15 and 30
+  minutes, at most 5 sends per handoff, and the checklist says
+  retrying with the customer and when she asked. The filing pack is
+  written (`templates.md`): exact body copy for both templates,
+  `owner_handoff_ping` and `onboard_setup_code`, ready to paste into
+  WhatsApp Manager. What is left is not code: filing both templates,
+  Meta approval for both, then the Render env vars in `templates.md`,
+  and the first pilot config once Snips confirms prices and durations
 - Many shops on one install: webhook routing is done, each WhatsApp
   number id maps to its shop in profiles/registry.json and each shop
   keeps its own stores under data/shops/<shop id>/; per shop dashboard
