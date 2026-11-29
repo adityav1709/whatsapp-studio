@@ -9,11 +9,14 @@ a restart — in memory would silently drop it on the deploy or
 spin-down that will happen overnight.
 
 An entry is {"handoff_id", "phone", "opened_at", "ping_sent_at",
-"nudged"}. No due time is stored: the opening is recomputed from
-the live profile at sweep time, so an hours edit never strands a
-ping. An entry leaves the queue when its handoff resolves, when its
-ping fails (the failure is visible on the checklist instead), or
-when its nudge has gone out.
+"nudged"}. A ping whose send failed retryable carries three more:
+"attempts" counts every send made for it, "sweeps" counts the sweep
+attempts so far, and "next_retry_at" is the epoch second the next
+sweep may try again. No due time is stored for an overnight hold:
+the opening is recomputed from the live profile at sweep time, so
+an hours edit never strands a ping. An entry leaves the queue when
+its handoff resolves, when its ping fails (the failure is visible
+on the checklist instead), or when its nudge is done.
 """
 from __future__ import annotations
 
@@ -57,6 +60,12 @@ class PendingPingStore:
                 self._entries = data if isinstance(data, list) else []
             except (json.JSONDecodeError, OSError):
                 self._entries = []
+            # Entries written before the retry fields existed load as
+            # an overnight hold: zero attempts, no next retry time.
+            for entry in self._entries:
+                entry.setdefault("attempts", 0)
+                entry.setdefault("sweeps", 0)
+                entry.setdefault("next_retry_at", None)
 
     def _save(self):
         if self.path is None:
@@ -64,9 +73,12 @@ class PendingPingStore:
         with self._save_lock:
             _atomic_write(self.path, json.dumps(self._entries, indent=2))
 
-    def hold(self, handoff_id, phone, opened_at):
+    def hold(self, handoff_id, phone, opened_at, attempts=0, next_retry_at=None):
         """Hold the ping for a handoff, or return the entry already
-        held for it: one handoff, one held ping, ever."""
+        held for it: one handoff, one held ping, ever. A retry hold
+        records the sends already spent on it and when the next sweep
+        may try again; an overnight hold leaves both at their
+        defaults."""
         existing = self.get(handoff_id)
         if existing is not None:
             return existing
@@ -76,6 +88,9 @@ class PendingPingStore:
             "opened_at": opened_at,
             "ping_sent_at": None,
             "nudged": False,
+            "attempts": attempts,
+            "sweeps": 0,
+            "next_retry_at": next_retry_at,
         }
         self._entries.append(entry)
         self._save()
@@ -110,6 +125,20 @@ class PendingPingStore:
         if entry is None:
             return None
         entry["nudged"] = True
+        self._save()
+        return entry
+
+    def mark_retry(self, handoff_id, attempts, sweeps, next_retry_at):
+        """A retryable send failed: remember how many sends the ping
+        has had, which sweep attempt this was, and when the next one
+        may try. The caller decides the next time; the store only
+        records it."""
+        entry = self.get(handoff_id)
+        if entry is None:
+            return None
+        entry["attempts"] = attempts
+        entry["sweeps"] = sweeps
+        entry["next_retry_at"] = next_retry_at
         self._save()
         return entry
 
