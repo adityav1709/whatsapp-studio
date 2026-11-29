@@ -131,6 +131,32 @@ class TemplatePayloadTest(unittest.TestCase):
         )
 
 
+    def test_empty_reason_and_trigger_fall_back_to_plain_words(self):
+        sender = FakeSender()
+        with tempfile.TemporaryDirectory() as tmp, studio_env(
+            OWNER_WHATSAPP_NUMBER=OWNER, OWNER_TEMPLATE_NAME=TEMPLATE
+        ):
+            studio = make_studio(tmp, sender=sender)
+            handoff = studio.handoffs.open("919999999998", "Priya", "", "")
+            studio.notifier.notify("Glow & Grace Salon", handoff)
+        self.assertEqual(
+            sender.template_calls,
+            [
+                (
+                    OWNER,
+                    TEMPLATE,
+                    "en_US",
+                    [
+                        "Glow & Grace Salon",
+                        "Priya (919999999998)",
+                        "asked for a person",
+                        "no message left",
+                    ],
+                )
+            ],
+        )
+
+
 class UnapprovedTemplateTest(unittest.TestCase):
     def test_unapproved_template_swallowed_logged_and_handoff_stays_open(self):
         sender = FakeSender(fail_template_with=template_error())
