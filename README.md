@@ -507,10 +507,12 @@ each is on at startup. `GET /webhook` (Meta's verification) and
 **Roadmap**
 - v0.5, v0.5a, v0.5b, v0.5c are done: the quiet-hours queue, the
   number check-back, the gated code challenge, and the truthful cap
-  line. What is left is not code: the code template filed alongside
-  the owner ping template (UTILITY, two body parameters: the code,
-  then the shop name), Meta approval for both templates, and the
-  first pilot config once Snips confirms prices and durations
+  line. The filing pack is written (`templates.md`): exact body
+  copy for both templates, `owner_handoff_ping` and
+  `onboard_setup_code`, ready to paste into WhatsApp Manager. What
+  is left is not code: filing both templates, Meta approval for
+  both, then the Render env vars in `templates.md`, and the first
+  pilot config once Snips confirms prices and durations
 - Many shops on one install: webhook routing is done, each WhatsApp
   number id maps to its shop in profiles/registry.json and each shop
   keeps its own stores under data/shops/<shop id>/; per shop dashboard
