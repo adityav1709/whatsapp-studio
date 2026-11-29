@@ -93,6 +93,17 @@ from .security import (
 from .send import MAX_TEXT_CHARS, sender_from_env
 
 
+# Owner WhatsApp ping retries. The first retry is 5 minutes after the
+# hold, set where the entry is held; a failed sweep then waits 15
+# minutes, then 30, then the entry is dropped. Three sweep attempts
+# at most, five sends per handoff at most: two in-request plus three
+# single-send sweep attempts.
+_RETRY_FIRST_MINUTES = 5
+_RETRY_DELAYS_MINUTES = (15, 30)
+_MAX_SWEEP_ATTEMPTS = 3
+_MAX_PING_SENDS = 5
+
+
 def _is_open_now(profile, now):
     hours_text = profile.hours_today(now.weekday())
     if is_closed(hours_text):
@@ -376,9 +387,39 @@ class Studio:
                 self.notifier, self.profile.name, handoff
             )
         if _is_open_now(self.profile, now):
-            return self._call_notifier(
+            status = self._call_notifier(
                 self.notifier, self.profile.name, handoff
             )
+            whatsapp = self._channel(WhatsAppNotifier)
+            if whatsapp is not None and getattr(
+                whatsapp, "last_retryable", False
+            ):
+                # The WhatsApp half failed on something transient, and
+                # Telegram may already have told Aditya: hold the ping
+                # for the sweep instead of dropping it, and say held,
+                # not failed, so the dashboard reads it as pending.
+                # A non-retryable failure returns the fanout status as
+                # today, and the checklist shows the failure at once.
+                try:
+                    self.pending_pings.hold(
+                        handoff["id"],
+                        handoff["phone"],
+                        handoff["opened_at"],
+                        attempts=whatsapp.last_attempts,
+                        next_retry_at=int(now.timestamp())
+                        + _RETRY_FIRST_MINUTES * 60,
+                    )
+                except Exception as exc:
+                    print(
+                        "owner ping retry queue failed, pinging now: {}".format(
+                            exc
+                        )
+                    )
+                    return self._call_notifier(
+                        self.notifier, self.profile.name, handoff
+                    )
+                return "held"
+            return status
         try:
             self.pending_pings.hold(
                 handoff["id"], handoff["phone"], handoff["opened_at"]
@@ -391,12 +432,13 @@ class Studio:
         return "held"
 
     def deliver_due_pings(self, now=None):
-        """Send the held owner pings whose shop has opened, and the
-        one nudge for the handoffs still open 15 minutes later. Runs
-        on the first request after opening, never on a timer: on the
-        free tier the process spins down overnight, so nothing here
-        can fire at a wall-clock time. Never raises: a throwing
-        sweep must not break the request it rode in on."""
+        """Send the held owner pings whose shop has opened, retry the
+        ones whose send failed transiently, and the one nudge for the
+        handoffs still open 15 minutes later. Runs on the first
+        request after opening, never on a timer: on the free tier the
+        process spins down overnight, so nothing here can fire at a
+        wall-clock time. Never raises: a throwing sweep must not break
+        the request it rode in on."""
         try:
             self._deliver_due_pings(now=now)
         except Exception as exc:
@@ -414,12 +456,24 @@ class Studio:
         # resolved. Entries whose ping already went out stay for the
         # nudge pass below.
         due = []
+        retries = []
         for entry in entries:
             handoff = self._handoff_by_id(entry["handoff_id"])
             if handoff is None or handoff["status"] != "open":
                 self.pending_pings.drop(entry["handoff_id"])
                 continue
             if entry.get("ping_sent_at") is not None:
+                continue
+            if entry.get("next_retry_at") is not None:
+                # A retry waits for its own time, and for the shop to
+                # be open: the morning opening gate would hold a 5
+                # minute retry until tomorrow. A closed shop waits for
+                # the morning sweep, when this rule fires instead.
+                retry_at = datetime.fromtimestamp(
+                    entry["next_retry_at"], tz=IST
+                )
+                if now >= retry_at and _is_open_now(self.profile, now):
+                    retries.append((entry, handoff))
                 continue
             opening = next_opening(
                 self.profile.hours_today,
@@ -429,6 +483,8 @@ class Studio:
                 due.append((entry, handoff))
         if due:
             self._send_due_pings(due, now)
+        if retries:
+            self._send_retry_pings(retries, now)
         self._send_due_nudges(now)
 
     def _send_due_pings(self, due, now):
@@ -440,8 +496,10 @@ class Studio:
         after the loop, for the attempted handoffs only, so a ping
         skipped because sending is off is never announced twice
         when it finally goes out. Sent entries stay for the nudge;
-        failed ones drop, the failure already on the checklist;
-        skipped ones stay queued for the next sweep."""
+        a retryable WhatsApp failure keeps the entry for the retry
+        pass instead of dropping it; other failed ones drop, the
+        failure already on the checklist; skipped ones stay queued
+        for the next sweep."""
         whatsapp = self._channel(WhatsAppNotifier)
         telegram = self._channel(TelegramNotifier)
         if whatsapp is None and telegram is not None:
@@ -477,12 +535,78 @@ class Studio:
                 )
                 attempted.append(handoff)
             elif status == "failed":
-                self.pending_pings.drop(entry["handoff_id"])
+                if whatsapp is not None and getattr(
+                    whatsapp, "last_retryable", False
+                ):
+                    # The morning WhatsApp send failed transiently:
+                    # keep the entry for the retry pass. Its Telegram
+                    # summary still goes out below, as the overnight
+                    # backup, and the retry pass sends WhatsApp only.
+                    self._keep_for_retry(
+                        entry, now, whatsapp.last_attempts
+                    )
+                else:
+                    self.pending_pings.drop(entry["handoff_id"])
                 attempted.append(handoff)
         if telegram is not None and attempted:
             telegram.notify_overnight_summary(
                 self.profile.name, attempted, now=now
             )
+
+    def _keep_for_retry(self, entry, now, attempts_made):
+        """A retryable WhatsApp failure keeps the ping for the next
+        sweep: count the sends spent, count this sweep attempt, and
+        set the next retry time from the ladder, 15 minutes after the
+        first failed sweep, 30 after the second. Returns True when
+        kept, False when the three sweep attempts are spent, or the
+        five send cap is hit, and the entry is dropped instead."""
+        attempts = entry.get("attempts", 0) + attempts_made
+        sweeps = entry.get("sweeps", 0) + 1
+        if sweeps >= _MAX_SWEEP_ATTEMPTS or attempts >= _MAX_PING_SENDS:
+            self.pending_pings.drop(entry["handoff_id"])
+            return False
+        delay = _RETRY_DELAYS_MINUTES[sweeps - 1]
+        self.pending_pings.mark_retry(
+            entry["handoff_id"],
+            attempts,
+            sweeps,
+            int(now.timestamp()) + delay * 60,
+        )
+        return True
+
+    def _send_retry_pings(self, retries, now):
+        """The retry pass: WhatsApp only, one send per entry, no
+        Telegram summary and no nudge. The owner already heard about
+        these handoffs on Telegram when they opened, or in the
+        morning summary, so a second summary would read as a new
+        overnight wait; and a retry that lands is done, not waiting.
+        A skipped send keeps the entry without consuming an attempt;
+        a retryable failure re-queues it; anything else drops it and
+        the checklist shows the failure."""
+        whatsapp = self._channel(WhatsAppNotifier)
+        if whatsapp is None:
+            return
+        for entry, handoff in retries:
+            aged = dict(handoff)
+            aged["reason"] = "Waiting since {}: {}".format(
+                _waiting_since(handoff["opened_at"], now),
+                (handoff.get("reason") or "").strip(),
+            )
+            try:
+                status = whatsapp.notify(
+                    self.profile.name, aged, retry_in_request=False
+                )
+            except Exception:
+                status = "failed"
+            status = status if status is not None else "sent"
+            if status == "sent":
+                self.pending_pings.drop(entry["handoff_id"])
+            elif status == "skipped":
+                continue
+            elif getattr(whatsapp, "last_retryable", False):
+                self._keep_for_retry(entry, now, whatsapp.last_attempts)
+            else:
+                self.pending_pings.drop(entry["handoff_id"])
 
     def _send_due_nudges(self, now):
         """The one nudge, 15 minutes after the morning ping, only
@@ -516,6 +640,18 @@ class Studio:
         for entry, _handoff in waiting:
             self.pending_pings.mark_nudged(entry["handoff_id"])
             self.pending_pings.drop(entry["handoff_id"])
+
+    def _pending_retry_entry(self):
+        """The oldest held ping waiting on a retry, or None: the
+        checklist shows its retry line instead of the failure the
+        last send recorded."""
+        for entry in self.pending_pings.all():
+            if (
+                entry.get("next_retry_at") is not None
+                and entry.get("ping_sent_at") is None
+            ):
+                return entry
+        return None
 
     def setup_checklist(self):
         """Four things a real install needs before it can serve a shop:
@@ -572,19 +708,44 @@ class Studio:
                 (n for n in children if isinstance(n, WhatsAppNotifier)), None
             )
             if whatsapp is not None:
-                note = whatsapp.failure_note()
-                if note is None:
+                retry = self._pending_retry_entry()
+                if retry is not None:
+                    # A retry is pending, so the checklist reads as a
+                    # checked line, never as the failure the last send
+                    # recorded: the note names the customer, so the
+                    # owner can call her direct from the dashboard.
+                    handoff = self._handoff_by_id(retry["handoff_id"])
+                    name = (handoff or {}).get("name") or "Customer"
+                    phone = retry.get("phone") or (handoff or {}).get(
+                        "phone"
+                    ) or ""
                     items.append(
                         (
-                            "Owner WhatsApp ping to {}".format(
-                                whatsapp.owner_number
-                            ),
+                            "Owner WhatsApp ping retrying, next try soon",
                             True,
-                            "",
+                            "Trying again for {} ({}), asked {}".format(
+                                name,
+                                phone,
+                                _waiting_since(
+                                    retry["opened_at"], india_now()
+                                ),
+                            ),
                         )
                     )
                 else:
-                    items.append(("Owner WhatsApp ping", False, note))
+                    note = whatsapp.failure_note()
+                    if note is None:
+                        items.append(
+                            (
+                                "Owner WhatsApp ping to {}".format(
+                                    whatsapp.owner_number
+                                ),
+                                True,
+                                "",
+                            )
+                        )
+                    else:
+                        items.append(("Owner WhatsApp ping", False, note))
             else:
                 _ready, reason = whatsapp_channel_status(
                     self.sender,
@@ -603,11 +764,14 @@ class Studio:
         # A ping held for opening is working as designed, not a
         # failure: it reads as a checked line, never as a failure
         # note, so the owner is not taught to ignore the checklist
-        # on the mornings the queue did its job.
+        # on the mornings the queue did its job. A retry entry is
+        # not a held one: it has its own line above, and its next
+        # opening would be the wrong time for it.
         held = [
             e
             for e in self.pending_pings.all()
             if e.get("ping_sent_at") is None
+            and e.get("next_retry_at") is None
         ]
         if held:
             openings = [
@@ -2867,7 +3031,20 @@ class Studio:
                 lines = []
                 for label, ok, hint in setup_items:
                     if ok:
-                        lines.append("<li>{}: done.</li>".format(html.escape(label)))
+                        # A checked line usually carries no note, but
+                        # the retry line does: the customer and when
+                        # she asked, so the owner can call her direct
+                        # from this page instead of hunting for it.
+                        if hint:
+                            lines.append(
+                                "<li>{}: done. {}</li>".format(
+                                    html.escape(label), html.escape(hint)
+                                )
+                            )
+                        else:
+                            lines.append(
+                                "<li>{}: done.</li>".format(html.escape(label))
+                            )
                     else:
                         lines.append(
                             "<li>{}: not done. {}</li>".format(
