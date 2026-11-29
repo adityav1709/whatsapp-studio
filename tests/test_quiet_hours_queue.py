@@ -10,10 +10,11 @@ import unittest
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
 from test_live_send import FakeSender, make_profile
 from test_llm import FixedLLM
-from test_owner_whatsapp_ping import template_error
+from test_owner_whatsapp_ping import FlakySender, http_error, studio_env, template_error
 from whatsapp_studio.app import Studio, make_server
 from whatsapp_studio.bookings import IST, next_opening
 from whatsapp_studio.config import BusinessProfile, Service
@@ -32,6 +33,10 @@ TEMPLATE = "owner_handoff_alert"
 
 # Friday Nov 27 2026, after the 8pm close; Saturday opens 10am.
 FRI_1100 = datetime(2026, 11, 27, 11, 0, tzinfo=IST)
+FRI_1105 = datetime(2026, 11, 27, 11, 5, tzinfo=IST)
+FRI_1120 = datetime(2026, 11, 27, 11, 20, tzinfo=IST)
+FRI_1150 = datetime(2026, 11, 27, 11, 50, tzinfo=IST)
+FRI_1200 = datetime(2026, 11, 27, 12, 0, tzinfo=IST)
 FRI_2320 = datetime(2026, 11, 27, 23, 20, tzinfo=IST)
 FRI_2345 = datetime(2026, 11, 27, 23, 45, tzinfo=IST)
 SAT_0930 = datetime(2026, 11, 28, 9, 30, tzinfo=IST)
@@ -442,6 +447,271 @@ class HttpSweepTest(unittest.TestCase):
                 httpd.server_close()
             self.assertEqual(len(sender.template_calls), 1)
             self.assertEqual(len(telegram.sent), 1)
+
+
+class AlwaysFailSender(FakeSender):
+    """Every template send fails with a fresh error of one status."""
+
+    def __init__(self, status=500, code=500):
+        super().__init__()
+        self.status = status
+        self.code = code
+
+    def send_template(self, to, template_name, language, parameters):
+        self.template_calls.append((to, template_name, language, list(parameters)))
+        raise http_error(self.status, self.code)
+
+
+def _failing_500_pair():
+    """Two fresh 500s: the two in-request attempts of one open-hours
+    ping, or one morning delivery."""
+    return [http_error(500, 500, "Internal error") for _ in range(2)]
+
+
+class RetryQueueTest(unittest.TestCase):
+    def test_open_hours_retryable_failure_held_then_swept(self):
+        with tempfile.TemporaryDirectory() as tmp, studio_env(
+            OWNER_WHATSAPP_NUMBER=OWNER, OWNER_TEMPLATE_NAME=TEMPLATE
+        ):
+            sender = FlakySender(_failing_500_pair())
+            studio, _sender, telegram = make_studio(tmp, sender=sender)
+            with mock.patch("time.sleep"):
+                handoff, result = _hold(studio, "919999999998", "Priya", FRI_1100)
+            # Telegram still sent once, and the fanout status is sent:
+            # the ping is held anyway, because the WhatsApp half
+            # failed on something transient.
+            self.assertEqual(result, "held")
+            self.assertEqual(len(telegram.sent), 1)
+            self.assertEqual(len(sender.template_calls), 2)
+            entries = studio.pending_pings.all()
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["attempts"], 2)
+            self.assertEqual(entries[0]["sweeps"], 0)
+            self.assertEqual(entries[0]["next_retry_at"], _epoch(FRI_1105))
+            retry = [
+                item for item in studio.setup_checklist()
+                if item[0].startswith("Owner WhatsApp ping retrying")
+            ]
+            self.assertEqual(len(retry), 1)
+            self.assertTrue(retry[0][1])
+            self.assertIn(
+                "Trying again for Priya (919999999998), asked ", retry[0][2]
+            )
+            self.assertIn("11:00 AM", retry[0][2])
+            self.assertFalse(
+                any(
+                    label.startswith("Owner ping held")
+                    for label, _ok, _hint in studio.setup_checklist()
+                )
+            )
+            # Many sweeps before the retry time send nothing.
+            for minutes in (1, 2, 4):
+                studio.deliver_due_pings(
+                    now=FRI_1100 + timedelta(minutes=minutes)
+                )
+            self.assertEqual(len(sender.template_calls), 2)
+            self.assertEqual(len(studio.pending_pings.all()), 1)
+            # The retry goes out on the next request after its time,
+            # WhatsApp only: no second Telegram summary.
+            studio.deliver_due_pings(now=FRI_1105)
+            self.assertEqual(len(sender.template_calls), 3)
+            self.assertEqual(len(telegram.sent), 1)
+            self.assertEqual(studio.pending_pings.all(), [])
+            done = [
+                item for item in studio.setup_checklist()
+                if item[0].startswith("Owner WhatsApp ping to")
+            ]
+            self.assertEqual(len(done), 1)
+            self.assertTrue(done[0][1])
+
+    def test_timeout_failure_holds_with_one_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sender = FlakySender([TimeoutError("timed out")])
+            studio, _sender, _telegram = make_studio(tmp, sender=sender)
+            with mock.patch("time.sleep"):
+                _handoff, result = _hold(studio, "919999999998", "Priya", FRI_1100)
+            self.assertEqual(result, "held")
+            self.assertEqual(len(sender.template_calls), 1)
+            entry = studio.pending_pings.all()[0]
+            self.assertEqual(entry["attempts"], 1)
+            self.assertEqual(entry["next_retry_at"], _epoch(FRI_1105))
+
+    def test_429_failure_holds_without_in_request_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sender = FlakySender([http_error(429, 4, "Rate limited")])
+            studio, _sender, _telegram = make_studio(tmp, sender=sender)
+            with mock.patch("time.sleep"):
+                _handoff, result = _hold(studio, "919999999998", "Priya", FRI_1100)
+            self.assertEqual(result, "held")
+            self.assertEqual(len(sender.template_calls), 1)
+            entry = studio.pending_pings.all()[0]
+            self.assertEqual(entry["attempts"], 1)
+            self.assertEqual(entry["next_retry_at"], _epoch(FRI_1105))
+
+    def test_non_retryable_open_hours_failure_never_held(self):
+        with tempfile.TemporaryDirectory() as tmp, studio_env(
+            OWNER_WHATSAPP_NUMBER=OWNER, OWNER_TEMPLATE_NAME=TEMPLATE
+        ):
+            sender = FlakySender([template_error()])
+            studio, _sender, telegram = make_studio(tmp, sender=sender)
+            with mock.patch("time.sleep"):
+                _handoff, result = _hold(studio, "919999999998", "Priya", FRI_1100)
+            # Telegram carried it, so the fanout says sent; the
+            # WhatsApp failure is visible on the checklist instead.
+            self.assertEqual(result, "sent")
+            self.assertEqual(len(telegram.sent), 1)
+            self.assertEqual(len(sender.template_calls), 1)
+            self.assertEqual(studio.pending_pings.all(), [])
+            failed = [
+                item for item in studio.setup_checklist()
+                if item[0] == "Owner WhatsApp ping"
+            ]
+            self.assertEqual(
+                failed,
+                [(
+                    "Owner WhatsApp ping",
+                    False,
+                    "Last ping failed: template not approved by Meta yet.",
+                )],
+            )
+
+    def test_sweep_cap_three_failures_then_drop(self):
+        with tempfile.TemporaryDirectory() as tmp, studio_env(
+            OWNER_WHATSAPP_NUMBER=OWNER, OWNER_TEMPLATE_NAME=TEMPLATE
+        ):
+            sender = AlwaysFailSender()
+            studio, _sender, telegram = make_studio(tmp, sender=sender)
+            with mock.patch("time.sleep"):
+                _handoff, result = _hold(studio, "919999999998", "Priya", FRI_1100)
+            self.assertEqual(result, "held")
+            self.assertEqual(len(sender.template_calls), 2)
+            studio.deliver_due_pings(now=FRI_1105)
+            self.assertEqual(len(sender.template_calls), 3)
+            entry = studio.pending_pings.all()[0]
+            self.assertEqual(entry["attempts"], 3)
+            self.assertEqual(entry["sweeps"], 1)
+            self.assertEqual(entry["next_retry_at"], _epoch(FRI_1120))
+            studio.deliver_due_pings(now=FRI_1120)
+            self.assertEqual(len(sender.template_calls), 4)
+            entry = studio.pending_pings.all()[0]
+            self.assertEqual(entry["attempts"], 4)
+            self.assertEqual(entry["sweeps"], 2)
+            self.assertEqual(entry["next_retry_at"], _epoch(FRI_1150))
+            studio.deliver_due_pings(now=FRI_1150)
+            self.assertEqual(len(sender.template_calls), 5)
+            self.assertEqual(studio.pending_pings.all(), [])
+            studio.deliver_due_pings(now=FRI_1200)
+            self.assertEqual(len(sender.template_calls), 5)
+            self.assertEqual(len(telegram.sent), 1)
+            failed = [
+                item for item in studio.setup_checklist()
+                if item[0] == "Owner WhatsApp ping"
+            ]
+            self.assertEqual(len(failed), 1)
+            self.assertFalse(failed[0][1])
+            self.assertIn("Meta error 500", failed[0][2])
+
+    def test_skipped_sweep_keeps_entry_without_consuming_an_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sender = FlakySender(_failing_500_pair())
+            studio, _sender, _telegram = make_studio(tmp, sender=sender)
+            with mock.patch("time.sleep"):
+                _handoff, result = _hold(studio, "919999999998", "Priya", FRI_1100)
+            self.assertEqual(result, "held")
+            studio.disable_sending()
+            studio.deliver_due_pings(now=FRI_1105)
+            self.assertEqual(len(sender.template_calls), 2)
+            entry = studio.pending_pings.all()[0]
+            self.assertEqual(entry["attempts"], 2)
+            self.assertEqual(entry["sweeps"], 0)
+            self.assertEqual(entry["next_retry_at"], _epoch(FRI_1105))
+            studio.enable_sending()
+            studio.deliver_due_pings(now=FRI_1105 + timedelta(minutes=1))
+            self.assertEqual(len(sender.template_calls), 3)
+            self.assertEqual(studio.pending_pings.all(), [])
+
+    def test_resolve_before_retry_drops_without_send(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sender = FlakySender(_failing_500_pair())
+            studio, _sender, _telegram = make_studio(tmp, sender=sender)
+            with mock.patch("time.sleep"):
+                handoff, result = _hold(studio, "919999999998", "Priya", FRI_1100)
+            self.assertEqual(result, "held")
+            studio.handoffs.resolve(handoff["id"])
+            studio.deliver_due_pings(now=FRI_1105)
+            self.assertEqual(len(sender.template_calls), 2)
+            self.assertEqual(studio.pending_pings.all(), [])
+
+    def test_retry_entry_survives_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sender = FlakySender(_failing_500_pair())
+            studio, _sender, _telegram = make_studio(tmp, sender=sender)
+            with mock.patch("time.sleep"):
+                handoff, _result = _hold(studio, "919999999998", "Priya", FRI_1100)
+            reloaded = PendingPingStore(Path(tmp) / "pending_pings.json")
+            entry = reloaded.get(handoff["id"])
+            self.assertEqual(entry["phone"], "919999999998")
+            self.assertEqual(entry["attempts"], 2)
+            self.assertEqual(entry["sweeps"], 0)
+            self.assertEqual(entry["next_retry_at"], _epoch(FRI_1105))
+
+    def test_overnight_failure_requeues_without_second_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sender = FlakySender(_failing_500_pair())
+            studio, _sender, telegram = make_studio(tmp, sender=sender)
+            _hold(studio, "919999999998", "Priya", FRI_2320)
+            with mock.patch("time.sleep"):
+                studio.deliver_due_pings(now=SAT_1000)
+            self.assertEqual(len(sender.template_calls), 2)
+            self.assertEqual(len(telegram.sent), 1)
+            self.assertIn("Customer waited overnight", telegram.sent[0])
+            entries = studio.pending_pings.all()
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["attempts"], 2)
+            self.assertEqual(entries[0]["sweeps"], 1)
+            self.assertEqual(entries[0]["next_retry_at"], _epoch(SAT_1015))
+            studio.deliver_due_pings(now=SAT_1015)
+            self.assertEqual(len(sender.template_calls), 3)
+            self.assertEqual(len(telegram.sent), 1)
+            self.assertEqual(studio.pending_pings.all(), [])
+
+    def test_retry_copy_has_no_dash(self):
+        with tempfile.TemporaryDirectory() as tmp, studio_env(
+            OWNER_WHATSAPP_NUMBER=OWNER, OWNER_TEMPLATE_NAME=TEMPLATE
+        ):
+            sender = FlakySender(_failing_500_pair())
+            studio, _sender, _telegram = make_studio(tmp, sender=sender)
+            with mock.patch("time.sleep"):
+                _hold(studio, "919999999998", "Priya", FRI_1100)
+            title, ok, hint = next(
+                item for item in studio.setup_checklist()
+                if item[0].startswith("Owner WhatsApp ping retrying")
+            )
+            self.assertTrue(ok)
+            for text in (title, hint):
+                self.assertNotIn("-", text)
+                self.assertNotIn("\u2013", text)
+                self.assertNotIn("\u2014", text)
+
+    def test_retry_note_renders_on_the_today_page(self):
+        # A checked line's note was dropped by the page renderer, so
+        # the retry line's customer and time never reached the owner:
+        # pin that both render on the today page.
+        with tempfile.TemporaryDirectory() as tmp, studio_env(
+            OWNER_WHATSAPP_NUMBER=OWNER, OWNER_TEMPLATE_NAME=TEMPLATE
+        ):
+            sender = FlakySender(_failing_500_pair())
+            studio, _sender, _telegram = make_studio(tmp, sender=sender)
+            with mock.patch("time.sleep"):
+                _hold(studio, "919999999998", "Priya", FRI_1100)
+            page = studio.dashboard_html("today", now=FRI_1100)
+            self.assertIn(
+                "Owner WhatsApp ping retrying, next try soon", page
+            )
+            self.assertIn(
+                "Trying again for Priya (919999999998), asked ", page
+            )
+            self.assertIn("11:00 AM", page)
 
 
 if __name__ == "__main__":
