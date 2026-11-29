@@ -19,6 +19,7 @@ import os
 import time
 import urllib.request
 from datetime import date, datetime, timedelta
+from urllib.error import URLError
 
 from .bookings import IST, format_date, format_time
 from .config import DAY_KEYS, DAY_LABELS
@@ -371,6 +372,38 @@ def _meta_error(exc):
     return None, str(exc)
 
 
+# How a failed owner ping may be retried: "now" is one quick retry in
+# this call plus the queue, "later" is the queue only, "never" is not
+# at all. A 5xx with an error body proves Meta said no, so a fast one
+# is safe to retry at once; a 429 must wait out the limit; a 4xx or a
+# Meta code like 132000 is permanent until a human fixes config or
+# approval. A transport error is only a fast retry when it returned
+# fast: one that burned the whole 10 second timeout, or a timeout
+# exception, goes to the queue, where the 5 minute gap is the
+# backoff. A 200 with no message id is an ambiguous accept, never
+# resent blind.
+def _classify_send_error(exc, elapsed):
+    """("now" | "later" | "never", code, message) for a failed send.
+    The HTTP status is read off the exception itself, before the body
+    is consumed: a reused error object reads empty the second time,
+    and the status is what decides retryability, not the Meta code."""
+    status = getattr(exc, "code", None)
+    code, message = _meta_error(exc)
+    if status is not None:
+        if 500 <= status < 600:
+            return ("now" if elapsed < 9 else "later"), code, message
+        if status == 429:
+            return "later", code, message
+        return "never", code, message
+    if isinstance(exc, ValueError):
+        return "never", code, message
+    if isinstance(exc, TimeoutError) or elapsed >= 9:
+        return "later", code, message
+    if isinstance(exc, (URLError, ConnectionError, OSError)):
+        return "now", code, message
+    return "never", code, message
+
+
 # Meta's words for the failures an owner can actually fix, keyed by
 # the code in the error body. Anything else is reported by its code.
 # 131026 is Meta's "message undeliverable": the number is not on
@@ -401,6 +434,12 @@ class WhatsAppNotifier:
         # reports it, so a template still waiting for Meta approval
         # says so plainly instead of failing silently. In memory only.
         self.last_failure = None
+        # What the last notify call did, for the queue: whether the
+        # failure may be retried later, and how many sends the call
+        # made. Set on every call, so a stale value from an earlier
+        # handoff can never re-queue a later one.
+        self.last_retryable = False
+        self.last_attempts = 0
 
     def failure_note(self):
         """One plain line about the last failed ping, or None when the
@@ -417,12 +456,16 @@ class WhatsAppNotifier:
             _short(self.last_failure.get("message"), 120)
         )
 
-    def notify(self, business_name, handoff):
+    def notify(self, business_name, handoff, retry_in_request=True):
         """Returns "sent", "skipped", or "failed": the queue treats the
         three differently, so they must not all look alike. Skipped
         means dry run or the kill switch, never a send; failed means
         Meta said no, and the failure is remembered for the
-        checklist."""
+        checklist. A fast transient failure is retried once in this
+        call, after a 1 second pause; anything slower or still failing
+        is left to the queue, which re-reads last_retryable and
+        last_attempts. The sweep calls with retry_in_request False,
+        so one sweep attempt is one send and the 5 send cap holds."""
         if self._is_live is not None and not self._is_live():
             # Dry run or the kill switch: record what would have gone
             # out, send nothing.
@@ -431,7 +474,11 @@ class WhatsAppNotifier:
                     business_name, self.owner_number
                 )
             )
+            self.last_retryable = False
+            self.last_attempts = 0
             return "skipped"
+        self.last_retryable = False
+        self.last_attempts = 0
         parameters = [
             _short(business_name, 80),
             "{} ({})".format(
@@ -442,21 +489,41 @@ class WhatsAppNotifier:
             ),
             _short((handoff.get("trigger") or "").strip() or "no message left", 200),
         ]
-        try:
-            self.sender.send_template(
-                self.owner_number, self.template_name, self.language, parameters
-            )
-        except Exception as exc:
-            code, message = _meta_error(exc)
-            self.last_failure = {
-                "code": code,
-                "message": message[:200],
-                "at": int(time.time()),
-            }
-            detail = "{} {}".format(code, message) if code is not None else message
-            print("owner whatsapp ping failed: {}".format(detail[:200]))
-            return "failed"
-        return "sent"
+        attempts = 0
+        while True:
+            attempts += 1
+            started = time.monotonic()
+            try:
+                self.sender.send_template(
+                    self.owner_number, self.template_name, self.language, parameters
+                )
+            except Exception as exc:
+                elapsed = time.monotonic() - started
+                category, code, message = _classify_send_error(exc, elapsed)
+                self.last_attempts = attempts
+                self.last_retryable = category in ("now", "later")
+                if (
+                    category == "now"
+                    and retry_in_request
+                    and attempts < 2
+                ):
+                    time.sleep(1)
+                    continue
+                self.last_failure = {
+                    "code": code,
+                    "message": message[:200],
+                    "at": int(time.time()),
+                }
+                detail = "{} {}".format(code, message) if code is not None else message
+                print("owner whatsapp ping failed: {}".format(detail[:200]))
+                return "failed"
+            self.last_attempts = attempts
+            self.last_retryable = False
+            # A ping that went out after an earlier failure clears the
+            # failure: the checklist must not stay red after the
+            # recovery it is reporting on.
+            self.last_failure = None
+            return "sent"
 
     def notify_booking(self, business_name, booking):
         return None
