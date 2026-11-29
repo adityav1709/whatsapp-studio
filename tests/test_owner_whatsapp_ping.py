@@ -12,7 +12,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from unittest import mock
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 from test_live_send import FakeSender, make_profile
 from test_llm import FixedLLM
@@ -44,6 +44,37 @@ def template_error(code=132000):
         {},
         io.BytesIO(body),
     )
+
+
+def http_error(status, code, message="Meta error"):
+    """A Meta error body with a chosen HTTP status, fresh per call:
+    a reused HTTPError reads an empty body the second time, so a
+    test that reuses one instance misclassifies the retry."""
+    body = json.dumps(
+        {"error": {"code": code, "message": message}}
+    ).encode("utf-8")
+    return HTTPError(
+        "https://graph.facebook.com/v21.0/123/messages",
+        status,
+        "Error",
+        {},
+        io.BytesIO(body),
+    )
+
+
+class FlakySender(FakeSender):
+    """Fails send_template with each error in turn, then succeeds:
+    one fresh error per attempt, the way Meta hands them out."""
+
+    def __init__(self, errors):
+        super().__init__()
+        self._errors = list(errors)
+
+    def send_template(self, to, template_name, language, parameters):
+        self.template_calls.append((to, template_name, language, list(parameters)))
+        if self._errors:
+            raise self._errors.pop(0)
+        return "wamid.template.{}".format(len(self.template_calls))
 
 
 @contextlib.contextmanager
@@ -193,6 +224,167 @@ class UnapprovedTemplateTest(unittest.TestCase):
         )
         self.assertEqual(len(sender.template_calls), 1)
         self.assertEqual(sender.template_calls[0][3][3], "sent a voice note")
+
+
+def _retry_notifier(sender):
+    return WhatsAppNotifier(sender, OWNER, TEMPLATE)
+
+
+def _retry_handoff():
+    return {"phone": "919999999998", "name": "Priya",
+            "reason": "asked for a person", "trigger": "hello"}
+
+
+class RetryTest(unittest.TestCase):
+    def test_fast_500_then_success_retries_once_in_request(self):
+        sender = FlakySender([http_error(500, 500, "Internal error")])
+        notifier = _retry_notifier(sender)
+        with mock.patch("time.sleep") as sleep:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                status = notifier.notify("Glow & Grace Salon", _retry_handoff())
+        self.assertEqual(status, "sent")
+        self.assertEqual(len(sender.template_calls), 2)
+        self.assertEqual(notifier.last_attempts, 2)
+        self.assertFalse(notifier.last_retryable)
+        self.assertIsNone(notifier.last_failure)
+        sleep.assert_called_once_with(1)
+
+    def test_transport_error_then_success_retries_once_in_request(self):
+        sender = FlakySender([URLError("connection refused")])
+        notifier = _retry_notifier(sender)
+        with mock.patch("time.sleep"):
+            status = notifier.notify("Glow & Grace Salon", _retry_handoff())
+        self.assertEqual(status, "sent")
+        self.assertEqual(len(sender.template_calls), 2)
+        self.assertIsNone(notifier.last_failure)
+
+    def test_unapproved_template_never_retries(self):
+        sender = FakeSender(fail_template_with=template_error())
+        notifier = _retry_notifier(sender)
+        with mock.patch("time.sleep") as sleep:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                status = notifier.notify("Glow & Grace Salon", _retry_handoff())
+        self.assertEqual(status, "failed")
+        self.assertEqual(len(sender.template_calls), 1)
+        self.assertFalse(notifier.last_retryable)
+        self.assertEqual(notifier.last_attempts, 1)
+        self.assertEqual(notifier.last_failure["code"], 132000)
+        self.assertIn("template not approved", notifier.failure_note())
+        sleep.assert_not_called()
+
+    def test_401_never_retries(self):
+        sender = FlakySender([http_error(401, 190, "Bad token")])
+        notifier = _retry_notifier(sender)
+        with mock.patch("time.sleep") as sleep:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                status = notifier.notify("Glow & Grace Salon", _retry_handoff())
+        self.assertEqual(status, "failed")
+        self.assertEqual(len(sender.template_calls), 1)
+        self.assertFalse(notifier.last_retryable)
+        sleep.assert_not_called()
+
+    def test_131026_never_retries(self):
+        sender = FakeSender(fail_template_with=template_error(131026))
+        notifier = _retry_notifier(sender)
+        with mock.patch("time.sleep") as sleep:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                status = notifier.notify("Glow & Grace Salon", _retry_handoff())
+        self.assertEqual(status, "failed")
+        self.assertEqual(len(sender.template_calls), 1)
+        self.assertFalse(notifier.last_retryable)
+        self.assertIn("could not be delivered", notifier.failure_note())
+        sleep.assert_not_called()
+
+    def test_timeout_never_retries_in_request_but_is_retryable(self):
+        sender = FlakySender([TimeoutError("timed out")])
+        notifier = _retry_notifier(sender)
+        with mock.patch("time.sleep") as sleep:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                status = notifier.notify("Glow & Grace Salon", _retry_handoff())
+        self.assertEqual(status, "failed")
+        self.assertEqual(len(sender.template_calls), 1)
+        self.assertTrue(notifier.last_retryable)
+        self.assertEqual(notifier.last_attempts, 1)
+        sleep.assert_not_called()
+
+    def test_429_never_retries_in_request_but_is_retryable(self):
+        sender = FlakySender([http_error(429, 4, "Rate limited")])
+        notifier = _retry_notifier(sender)
+        with mock.patch("time.sleep") as sleep:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                status = notifier.notify("Glow & Grace Salon", _retry_handoff())
+        self.assertEqual(status, "failed")
+        self.assertEqual(len(sender.template_calls), 1)
+        self.assertTrue(notifier.last_retryable)
+        sleep.assert_not_called()
+
+    def test_slow_500_goes_to_the_queue_not_an_in_request_retry(self):
+        sender = FlakySender([http_error(500, 500, "Internal error")])
+        notifier = _retry_notifier(sender)
+        with mock.patch("time.sleep") as sleep, mock.patch(
+            "time.monotonic", side_effect=[0.0, 9.5]
+        ):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                status = notifier.notify("Glow & Grace Salon", _retry_handoff())
+        self.assertEqual(status, "failed")
+        self.assertEqual(len(sender.template_calls), 1)
+        self.assertTrue(notifier.last_retryable)
+        sleep.assert_not_called()
+
+    def test_200_without_message_id_never_retries(self):
+        sender = FlakySender(
+            [ValueError("Meta send succeeded but returned no message id")]
+        )
+        notifier = _retry_notifier(sender)
+        with mock.patch("time.sleep") as sleep:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                status = notifier.notify("Glow & Grace Salon", _retry_handoff())
+        self.assertEqual(status, "failed")
+        self.assertEqual(len(sender.template_calls), 1)
+        self.assertFalse(notifier.last_retryable)
+        sleep.assert_not_called()
+
+    def test_success_after_an_earlier_failure_clears_the_failure(self):
+        sender = FlakySender([
+            http_error(500, 500, "Internal error"),
+            http_error(500, 500, "Internal error"),
+        ])
+        notifier = _retry_notifier(sender)
+        with mock.patch("time.sleep"):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                status = notifier.notify("Glow & Grace Salon", _retry_handoff())
+        self.assertEqual(status, "failed")
+        self.assertIsNotNone(notifier.last_failure)
+        with mock.patch("time.sleep"):
+            status = notifier.notify("Glow & Grace Salon", _retry_handoff())
+        self.assertEqual(status, "sent")
+        self.assertEqual(len(sender.template_calls), 3)
+        self.assertIsNone(notifier.last_failure)
+        self.assertIsNone(notifier.failure_note())
+
+    def test_sweep_attempt_is_a_single_send(self):
+        sender = FlakySender([http_error(500, 500, "Internal error")])
+        notifier = _retry_notifier(sender)
+        with mock.patch("time.sleep") as sleep:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                status = notifier.notify(
+                    "Glow & Grace Salon", _retry_handoff(),
+                    retry_in_request=False,
+                )
+        self.assertEqual(status, "failed")
+        self.assertEqual(len(sender.template_calls), 1)
+        self.assertTrue(notifier.last_retryable)
+        sleep.assert_not_called()
 
 
 class FanoutTest(unittest.TestCase):
