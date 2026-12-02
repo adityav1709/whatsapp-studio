@@ -1,0 +1,13 @@
+# Proving my number is really mine
+
+I run my salon on my feet all day. When I sit down to set up this receptionist, I am doing it on my phone, between customers, with one hand free. I have maybe three minutes before someone walks in or my phone rings.
+
+Right now the form asks me to type my WhatsApp number twice. That part is fine. Typing it twice catches a slip of the finger, and the form keeps everything I typed if I get something wrong. What worries me is what the form cannot see. I can type a number twice and still be wrong twice. One wrong digit and my receptionist answers from nowhere, and my customers get nothing. I would only find out later, when a customer tells me she messaged and nobody replied. That is the fear. Not the typing. The silence after.
+
+What would make me close the form and not come back? Anything that pulls me out of the page. If I have to leave the form, open another app, find a code, remember it, come back and type it in before it runs out, I will lose my place. My phone may reload the page. My services and prices may vanish. A customer may walk in halfway through and I will forget where I was. A code that expires, a code that never arrives, a second try, a third try, being told I did it wrong in words I do not understand. Any of that and I am done. I will tell myself I will do it later, and later never comes.
+
+What proof would I trust? A person, not a code. The form already tells me Aditya will message me on WhatsApp to switch this on, and only he sees my number, and nothing goes live until I say so. That I trust, because I know who Aditya is and I can answer a person. If he messages me on the number I gave, uses my shop name, and asks me to reply yes, that is proof enough for me. I would also trust seeing my own number shown back to me big and clear before I finish, with a plain question: is this the number your customers already message? Let me read it once more and fix it if it is wrong.
+
+What must never happen? Never ask me to fetch a code from WhatsApp while I am filling in this form on the same phone. I cannot be in two apps at once with a customer waiting. Never switch anything on, message any customer, or show my number to anyone before I have said yes in plain words. Never lock me out because a code did not arrive. My number is my shop. If I mistype it, help me fix it. Do not punish me for it.
+
+So this is the line for me. I feel safe when the check is short, in words I know, inside the same page, and I stay in charge of when things go live. I feel annoyed when the check treats me like I am the problem, makes me wait, makes me switch apps, or makes me start over. Keep it human. Let Aditya say hello on WhatsApp, let me say yes, and let that be enough.
